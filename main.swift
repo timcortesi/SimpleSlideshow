@@ -5,6 +5,7 @@ import AppKit
 import UniformTypeIdentifiers
 import Combine
 import PDFKit
+import Network
 
 // MARK: - Constants & Layout Configuration
 enum LayoutConstants {
@@ -44,7 +45,7 @@ enum SupportedFormats {
         "psd", "jp2", "jxl", "exr", "hdr", "raw", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2"
     ]
     static let videos: Set<String> = [
-        "mp4", "m4v", "mov", "mpg", "mpeg", "ts", "mts", "m2ts", "dv", "flv"
+        "mp4", "m4v", "mov", "mpg", "mpeg", "ts", "mts", "m2ts", "dv", "flv", "mkv"
     ]
     static let audios: Set<String> = [
         "mp3", "m4a", "m4b", "aac", "wav", "aiff", "aif", "flac", "caf", "ac3", "au", "snd"
@@ -54,6 +55,271 @@ enum SupportedFormats {
     static func isSupported(_ ext: String) -> Bool {
         let e = ext.lowercased()
         return images.contains(e) || videos.contains(e) || audios.contains(e) || documents.contains(e)
+    }
+}
+
+// MARK: - Local On-The-Fly MKV Transmuxer Server
+final class MKVStreamServer: @unchecked Sendable {
+    static let shared = MKVStreamServer()
+    
+    private let port: UInt16 = 58421
+    private var listener: NWListener?
+    private let serverQueue = DispatchQueue(label: "com.simpleslideshow.mkvserver", qos: .userInitiated)
+    private var isRunning = false
+    
+    private init() {
+        print("[MKVServer] Initializing MKVStreamServer instance...")
+        startServer()
+    }
+    
+    func streamingURL(for fileURL: URL) -> URL {
+        guard fileURL.pathExtension.lowercased() == "mkv" else {
+            print("[MKVServer] File extension is '.\(fileURL.pathExtension)' (not MKV). Returning original file URL.")
+            return fileURL
+        }
+        
+        if !isRunning {
+            print("[MKVServer] Server was not running when streaming URL requested. Restarting server...")
+            startServer()
+        }
+        
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = Int(port)
+        components.path = "/stream"
+        components.queryItems = [URLQueryItem(name: "path", value: fileURL.path)]
+        
+        let streamURL = components.url ?? fileURL
+        print("[MKVServer] Generated HTTP stream URL: \(streamURL.absoluteString)")
+        return streamURL
+    }
+    
+    private func startServer() {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            print("[MKVServer] ❌ Invalid port raw value: \(port)")
+            return
+        }
+        
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            listener = try NWListener(using: params, on: nwPort)
+            
+            listener?.stateUpdateHandler = { [weak self] state in
+                print("[MKVServer] Listener state changed: \(state)")
+                switch state {
+                case .ready:
+                    print("[MKVServer] ✅ Listener is READY on port \(self?.port ?? 0)")
+                    self?.isRunning = true
+                case .failed(let error):
+                    print("[MKVServer] ❌ Listener FAILED with error: \(error.localizedDescription)")
+                    self?.isRunning = false
+                case .cancelled:
+                    print("[MKVServer] ⚠️ Listener CANCELLED")
+                    self?.isRunning = false
+                default:
+                    break
+                }
+            }
+            
+            listener?.newConnectionHandler = { [weak self] connection in
+                print("[MKVServer] 📩 Incoming TCP connection from: \(connection.endpoint)")
+                self?.handleConnection(connection)
+            }
+            
+            listener?.start(queue: serverQueue)
+            print("[MKVServer] Starting NWListener on port \(port)...")
+        } catch {
+            print("[MKVServer] ❌ Failed to start listener on port \(port): \(error)")
+        }
+    }
+    
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: serverQueue)
+        
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, error in
+            if let error = error {
+                print("[MKVServer] Connection receive error: \(error.localizedDescription)")
+                connection.cancel()
+                return
+            }
+            
+            guard let self = self, let data = data, let requestString = String(data: data, encoding: .utf8) else {
+                print("[MKVServer] Unable to decode incoming HTTP request buffer")
+                connection.cancel()
+                return
+            }
+            
+            print("[MKVServer] --- Received Raw HTTP Request ---\n\(requestString.trimmingCharacters(in: .whitespacesAndNewlines))\n---------------------------------")
+            
+            guard let firstLine = requestString.components(separatedBy: "\r\n").first else {
+                print("[MKVServer] Empty request line received")
+                connection.cancel()
+                return
+            }
+            
+            let parts = firstLine.split(separator: " ")
+            guard parts.count >= 2, let requestURL = URL(string: String(parts[1])),
+                  let components = URLComponents(url: requestURL, resolvingAgainstBaseURL: false),
+                  let filePath = components.queryItems?.first(where: { $0.name == "path" })?.value else {
+                print("[MKVServer] ❌ Missing 'path' parameter in query line: '\(firstLine)'")
+                let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+                connection.send(content: response.data(using: .utf8), completion: .contentProcessed({ _ in connection.cancel() }))
+                return
+            }
+            
+            if firstLine.hasPrefix("HEAD") {
+                print("[MKVServer] Responding to HEAD request for: \(filePath)")
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"
+                connection.send(content: response.data(using: .utf8), completion: .contentProcessed({ _ in connection.cancel() }))
+                return
+            }
+            
+            guard firstLine.hasPrefix("GET ") else {
+                print("[MKVServer] Received non-GET/HEAD request: '\(firstLine)'. Cancelling.")
+                connection.cancel()
+                return
+            }
+            
+            print("[MKVServer] Valid GET request targeting path: \(filePath)")
+            self.streamMKV(filePath: filePath, connection: connection)
+        }
+    }
+    
+    private func findFFmpegPath() -> String? {
+        print("[MKVServer] Checking FFmpeg binary locations...")
+        let candidatePaths = [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg"
+        ]
+        for path in candidatePaths {
+            if FileManager.default.fileExists(atPath: path) {
+                print("[MKVServer] ✅ Found FFmpeg at path: \(path)")
+                return path
+            }
+        }
+        
+        print("[MKVServer] Checking system path via '/usr/bin/which ffmpeg'...")
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
+        process.arguments = ["ffmpeg"]
+        process.standardOutput = pipe
+        try? process.run()
+        process.waitUntilExit()
+        
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            print("[MKVServer] ✅ Found FFmpeg via 'which': \(path)")
+            return path
+        }
+        
+        print("[MKVServer] ❌ FFmpeg binary NOT found on system!")
+        return nil
+    }
+    
+    private func streamMKV(filePath: String, connection: NWConnection) {
+        guard let ffmpegPath = findFFmpegPath() else {
+            print("[MKVServer] ❌ FFmpeg not available to stream MKV file.")
+            let errorMsg = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nFFmpeg not found. Please install ffmpeg via Homebrew (brew install ffmpeg)."
+            connection.send(content: errorMsg.data(using: .utf8), completion: .contentProcessed({ _ in connection.cancel() }))
+            return
+        }
+        
+        guard FileManager.default.fileExists(atPath: filePath) else {
+            print("[MKVServer] ❌ Target file does not exist at path: \(filePath)")
+            let errorMsg = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\r\nFile not found."
+            connection.send(content: errorMsg.data(using: .utf8), completion: .contentProcessed({ _ in connection.cancel() }))
+            return
+        }
+        
+        print("[MKVServer] Sending 200 OK header to AVPlayer...")
+        let httpHeader = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: keep-alive\r\n\r\n"
+        connection.send(content: httpHeader.data(using: .utf8), completion: .contentProcessed({ sendError in
+            if let sendError = sendError {
+                print("[MKVServer] ❌ Error sending HTTP response headers: \(sendError.localizedDescription)")
+            } else {
+                print("[MKVServer] ✅ HTTP response headers sent successfully.")
+            }
+        }))
+        
+        let process = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        
+        process.executableURL = URL(fileURLWithPath: ffmpegPath)
+        process.arguments = [
+            "-loglevel", "info",
+            "-i", filePath,
+            "-c", "copy",
+            "-f", "mp4",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "pipe:1"
+        ]
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        
+        print("[MKVServer] Executing: \(ffmpegPath) \(process.arguments?.joined(separator: " ") ?? "")")
+        
+        let errHandle = errPipe.fileHandleForReading
+        errHandle.readabilityHandler = { handle in
+            let errData = handle.availableData
+            if !errData.isEmpty, let errStr = String(data: errData, encoding: .utf8) {
+                print("[FFmpeg Stderr] \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+        
+        let outHandle = outPipe.fileHandleForReading
+        var totalBytesTransmuxed = 0
+        
+        outHandle.readabilityHandler = { fileHandle in
+            let availableData = fileHandle.availableData
+            if availableData.isEmpty {
+                print("[MKVServer] FFmpeg output EOF reached. Total bytes sent: \(totalBytesTransmuxed)")
+                outHandle.readabilityHandler = nil
+                errHandle.readabilityHandler = nil
+                connection.cancel()
+                if process.isRunning { process.terminate() }
+            } else {
+                totalBytesTransmuxed += availableData.count
+                print("[MKVServer] Streaming chunk: \(availableData.count) bytes (Total: \(totalBytesTransmuxed) bytes)")
+                connection.send(content: availableData, completion: .contentProcessed({ sendError in
+                    if let sendError = sendError {
+                        print("[MKVServer] ❌ Error streaming chunk to connection: \(sendError.localizedDescription)")
+                        outHandle.readabilityHandler = nil
+                        errHandle.readabilityHandler = nil
+                        connection.cancel()
+                        if process.isRunning { process.terminate() }
+                    }
+                }))
+            }
+        }
+        
+        connection.stateUpdateHandler = { state in
+            print("[MKVServer] Stream NWConnection state updated: \(state)")
+            switch state {
+            case .cancelled, .failed(_):
+                print("[MKVServer] Stream connection ended. Terminating FFmpeg process...")
+                outHandle.readabilityHandler = nil
+                errHandle.readabilityHandler = nil
+                if process.isRunning { process.terminate() }
+            default:
+                break
+            }
+        }
+        
+        do {
+            try process.run()
+            print("[MKVServer] ✅ FFmpeg process launched successfully (PID: \(process.processIdentifier))")
+        } catch {
+            print("[MKVServer] ❌ Failed to launch FFmpeg process: \(error.localizedDescription)")
+            outHandle.readabilityHandler = nil
+            errHandle.readabilityHandler = nil
+            connection.cancel()
+        }
     }
 }
 
@@ -306,6 +572,7 @@ actor ImageLoader {
                     ThumbnailCache.shared.setObject(image, forKey: key, cost: cost)
                     return image
                 } catch {
+                    print("[ImageLoader] QuickLook thumbnail failed for video: \(item.name). Falling back to AVAsset frame extraction...")
                     if let frameImage = await ImageLoader.generateVideoFrameThumbnail(for: item.url, targetSize: size) {
                         let cost = Int(frameImage.size.width * frameImage.size.height * 4)
                         ThumbnailCache.shared.setObject(frameImage, forKey: key, cost: cost)
@@ -341,7 +608,9 @@ actor ImageLoader {
     }
     
     nonisolated static func generateVideoFrameThumbnail(for url: URL, targetSize: CGSize) async -> NSImage? {
-        let asset = AVURLAsset(url: url)
+        print("[ImageLoader] Generating video frame thumbnail for: \(url.lastPathComponent)")
+        let playbackURL = MKVStreamServer.shared.streamingURL(for: url)
+        let asset = AVURLAsset(url: playbackURL)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         
@@ -361,6 +630,7 @@ actor ImageLoader {
         
         for time in candidateTimes {
             if let (cgImage, _) = try? await generator.image(at: time) {
+                print("[ImageLoader] ✅ Video thumbnail generated successfully at \(time.seconds)s")
                 return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
             }
         }
@@ -370,10 +640,12 @@ actor ImageLoader {
         
         for time in candidateTimes {
             if let (cgImage, _) = try? await generator.image(at: time) {
+                print("[ImageLoader] ✅ Video thumbnail generated successfully (exact) at \(time.seconds)s")
                 return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
             }
         }
         
+        print("[ImageLoader] ❌ Failed to generate video thumbnail frame for: \(url.lastPathComponent)")
         return nil
     }
 
@@ -582,23 +854,37 @@ final class PlayerViewModel: ObservableObject {
     }
     
     func setupPlayer(for url: URL) {
+        print("[PlayerViewModel] Setting up player for URL: \(url.absoluteString)")
         cleanup()
         
         let didStart = url.startAccessingSecurityScopedResource()
+        print("[PlayerViewModel] Security scoped resource access: \(didStart)")
         if didStart { securityScopedURL = url }
         
         if let cachedSize = Self.sizeCache[url] {
+            print("[PlayerViewModel] Found cached natural size: \(cachedSize)")
             self.assetNaturalSize = cachedSize
         }
         
-        let asset = AVURLAsset(url: url)
+        let playbackURL = MKVStreamServer.shared.streamingURL(for: url)
+        print("[PlayerViewModel] Playback URL resolved to: \(playbackURL.absoluteString)")
+        
+        let asset = AVURLAsset(url: playbackURL)
         let playerItem = AVPlayerItem(asset: asset)
         
         statusObserver = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                print("[PlayerViewModel] PlayerItem status updated: \(item.status.rawValue) (0=unknown, 1=readyToPlay, 2=failed)")
                 if item.status == .failed {
+                    print("[PlayerViewModel] ❌ PlayerItem FAILED with error: \(String(describing: item.error?.localizedDescription))")
+                    if let nsError = item.error as NSError? {
+                        print("[PlayerViewModel] ❌ Failure Domain: \(nsError.domain), Code: \(nsError.code)")
+                        print("[PlayerViewModel] ❌ UserInfo: \(nsError.userInfo)")
+                    }
                     self.onVideoEnded?()
+                } else if item.status == .readyToPlay {
+                    print("[PlayerViewModel] ✅ PlayerItem READY TO PLAY. Duration: \(item.duration.seconds)s")
                 }
             }
         }
@@ -610,6 +896,7 @@ final class PlayerViewModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self = self else { return }
+                print("[PlayerViewModel] AVPlayerItemDidPlayToEndTime received.")
                 self.removeEndObserver()
                 self.onVideoEnded?()
             }
@@ -635,6 +922,7 @@ final class PlayerViewModel: ObservableObject {
         timeObserverToken = token
         
         sizeTask = Task {
+            print("[PlayerViewModel] Loading video tracks for natural size...")
             if let track = try? await asset.loadTracks(withMediaType: .video).first {
                 guard !Task.isCancelled else { return }
                 let size = try? await track.load(.naturalSize)
@@ -642,12 +930,16 @@ final class PlayerViewModel: ObservableObject {
                 if let size = size, !Task.isCancelled {
                     let isRotated = (transform?.a == 0 && transform?.b == 1.0) || (transform?.a == 0 && transform?.b == -1.0)
                     let finalSize = isRotated ? CGSize(width: size.height, height: size.width) : size
+                    print("[PlayerViewModel] Loaded natural size: \(finalSize)")
                     Self.sizeCache[url] = finalSize
                     self.assetNaturalSize = finalSize
                 }
+            } else {
+                print("[PlayerViewModel] No video track found or track loading cancelled.")
             }
         }
         
+        print("[PlayerViewModel] Invoking player.play()")
         newPlayer.play()
     }
     
@@ -686,6 +978,7 @@ final class PlayerViewModel: ObservableObject {
     }
     
     func cleanup() {
+        print("[PlayerViewModel] Cleaning up active player and observers...")
         sizeTask?.cancel()
         sizeTask = nil
         statusObserver?.invalidate()
@@ -801,6 +1094,7 @@ final class AppState: ObservableObject {
         
         sharedPlayerViewModel.onVideoEnded = { [weak self] in
             guard let self = self else { return }
+            print("[AppState] Video playback ended.")
             self.isPaused = false
             if self.isSlideshowActive {
                 self.moveSlideshowSelection(by: 1, userInitiated: false)
@@ -894,6 +1188,7 @@ final class AppState: ObservableObject {
     }
     
     func loadDirectory(_ url: URL, pushHistory: Bool = true) {
+        print("[AppState] loadDirectory called for URL: \(url.path)")
         NSCursor.unhide()
         PiPManager.shared.closePiP(state: self)
         errorMessage = nil
@@ -994,6 +1289,7 @@ final class AppState: ObservableObject {
         }.value
 
         if let result = parsedItems {
+            print("[AppState] Successfully parsed \(result.count) items from folder: \(target.lastPathComponent)")
             self.items = result
             if resetIndex {
                 self.selectedIndex = 0
@@ -1001,6 +1297,7 @@ final class AppState: ObservableObject {
                 self.selectedIndex = min(max(0, self.selectedIndex), max(0, self.items.count - 1))
             }
         } else {
+            print("[AppState] ❌ Failed to parse items from directory: \(target.path)")
             self.errorMessage = "Unable to read directory permissions."
             self.items = []
         }
@@ -1036,6 +1333,8 @@ final class AppState: ObservableObject {
         if let idx = index { self.selectedIndex = idx }
         guard let item = selectedItem else { return }
         
+        print("[AppState] startSlideshow called at index \(selectedIndex): \(item.name) (isVideo: \(item.isVideo), isMKV: \(item.ext == "mkv"))")
+        
         if item.isDirectory {
             loadDirectory(item.url)
             return
@@ -1064,6 +1363,7 @@ final class AppState: ObservableObject {
     }
     
     func exitSlideshow() {
+        print("[AppState] Exiting slideshow")
         isSlideshowActive = false
         isZoomed = false
         isRandomEnabled = false
@@ -1271,7 +1571,6 @@ final class AppState: ObservableObject {
                 playedIndices = [selectedIndex]
             }
             
-            // Pre-plan the next random item if we are at the end of current history
             if randomHistoryIndex + 1 >= randomHistory.count {
                 if let nextRandom = pickNextRandomIndex() {
                     randomHistory.append(nextRandom)
