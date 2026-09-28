@@ -1340,6 +1340,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // Prevent macOS from re-opening primary scene windows on Dock clicks when PiP is active
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if PiPManager.shared.isPiPActive {
+            WindowManager.primaryWindow?.orderOut(nil)
+            return false
+        }
+        return true
+    }
+
+    // Ensure primary window remains hidden when restoring from Command-H (unhide)
+    func applicationDidUnhide(_ notification: Notification) {
+        if PiPManager.shared.isPiPActive {
+            WindowManager.primaryWindow?.orderOut(nil)
+            DispatchQueue.main.async {
+                WindowManager.primaryWindow?.orderOut(nil)
+            }
+        }
+    }
+
+    // Ensure primary window remains hidden when app becomes active while PiP is running
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if PiPManager.shared.isPiPActive {
+            WindowManager.primaryWindow?.orderOut(nil)
+            DispatchQueue.main.async {
+                WindowManager.primaryWindow?.orderOut(nil)
+            }
+        }
+    }
+
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         handleOpenURL(URL(fileURLWithPath: filename))
         return true
@@ -2258,7 +2287,7 @@ struct SlideshowView: View {
                             showVolumePopover: $showVolumePopover,
                             totalWidth: proxy.size.width
                         )
-                        .padding(.bottom, state.isFullScreen ? 75 : 16)
+                        .padding(.bottom, 16)
                     }
                     .transition(.opacity)
                 }
