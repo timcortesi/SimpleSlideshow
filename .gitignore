@@ -3,3 +3,6 @@
 /python/myenv
 .DS_Store
 Simple Slideshow.app
+/android/app/build
+/android/.gradle
+/android/gradle
