@@ -671,16 +671,23 @@ class VaultManager(private val context: Context) {
     }
 
     fun addCustomFolder(folderPath: String) {
+        addCustomFolders(listOf(folderPath))
+    }
+
+    fun addCustomFolders(folderPaths: Collection<String>) {
         val masterKey = activeMasterKey ?: return
+        val cleanPaths = folderPaths.map { it.trim('/') }.filter { it.isNotEmpty() }
+        if (cleanPaths.isEmpty()) return
+
         val currentDecrypted = getCustomFolders().toMutableSet()
-        currentDecrypted.add(folderPath)
+        if (!currentDecrypted.addAll(cleanPaths)) return
 
         val encryptedSet = currentDecrypted.map { path ->
             val encBytes = encryptAESGCM(path.toByteArray(Charsets.UTF_8), masterKey)
             android.util.Base64.encodeToString(encBytes, android.util.Base64.NO_WRAP)
         }.toSet()
 
-        prefs.edit().putStringSet("enc_custom_folders", encryptedSet).apply()
+        prefs.edit().putStringSet("enc_custom_folders", encryptedSet).commit()
     }
 
     fun removeCustomFolder(folderPath: String) {
@@ -693,7 +700,7 @@ class VaultManager(private val context: Context) {
             android.util.Base64.encodeToString(encBytes, android.util.Base64.NO_WRAP)
         }.toSet()
 
-        prefs.edit().putStringSet("enc_custom_folders", encryptedSet).apply()
+        prefs.edit().putStringSet("enc_custom_folders", encryptedSet).commit()
     }
 
     fun saveEncryptedThumbnail(id: String, bitmap: Bitmap) {
@@ -1958,10 +1965,11 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                     context.contentResolver.takePersistableUriPermission(treeUri, flags)
                 } catch (_: Throwable) {}
 
-                val rootDirName = getDirectoryNameFromTreeUri(context, treeUri)
-                val currentPath = _currentFolderPath.value
-                val rootVaultFolderPath = if (currentPath.isEmpty()) rootDirName else "$currentPath/$rootDirName"
-                vaultManager.addCustomFolder(rootVaultFolderPath)
+                val rootDirName = getDirectoryNameFromTreeUri(context, treeUri).trim('/')
+                val safeRootDirName = if (rootDirName.isEmpty()) "Imported_Folder" else rootDirName
+                val currentPath = _currentFolderPath.value.trim('/')
+                val rootVaultFolderPath = if (currentPath.isEmpty()) safeRootDirName else "$currentPath/$safeRootDirName"
+                val discoveredFolders = linkedSetOf(rootVaultFolderPath)
 
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
                 var count = 0
@@ -1971,11 +1979,17 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                     treeUri = treeUri,
                     initialDocId = rootDocId,
                     initialVaultFolderPath = rootVaultFolderPath,
+                    onFolderDiscovered = { folderPath ->
+                        val cleanFolderPath = folderPath.trim('/')
+                        if (cleanFolderPath.isNotEmpty()) {
+                            discoveredFolders.add(cleanFolderPath)
+                        }
+                    },
                     onItemImported = { name ->
                         count++
                         _operationProgressState.value = OperationProgressState(
                             isActive = true,
-                            title = "Importing '$rootDirName'",
+                            title = "Importing '$safeRootDirName'",
                             currentItemName = name,
                             processedCount = count,
                             totalCount = 0,
@@ -1988,6 +2002,7 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                     }
                 )
 
+                vaultManager.addCustomFolders(discoveredFolders)
                 loadVaultItems()
                 withContext(Dispatchers.Main) {
                     if (failedList.isNotEmpty()) {
@@ -2026,11 +2041,13 @@ class VaultViewModel(private val context: Context) : ViewModel() {
         treeUri: Uri,
         initialDocId: String,
         initialVaultFolderPath: String,
+        onFolderDiscovered: (String) -> Unit,
         onItemImported: suspend (String) -> Unit,
         onItemFailed: suspend (String) -> Unit
     ) {
         val queue = ArrayDeque<FolderImportTask>()
-        queue.add(FolderImportTask(initialDocId, initialVaultFolderPath))
+        val cleanInitialPath = initialVaultFolderPath.trim('/')
+        queue.add(FolderImportTask(initialDocId, cleanInitialPath))
 
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -2053,33 +2070,39 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                         while (c.moveToNext()) {
                             currentCoroutineContext().ensureActive()
                             val docId = c.getString(idColumn) ?: continue
-                            val name = c.getString(nameColumn) ?: "File_${System.currentTimeMillis()}"
+                            val rawName = c.getString(nameColumn) ?: "File_${System.currentTimeMillis()}"
+                            val cleanName = rawName.trim('/')
                             val mimeType = c.getString(mimeColumn) ?: ""
 
                             if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-                                val subVaultFolderPath = "${task.vaultFolderPath}/$name"
-                                vaultManager.addCustomFolder(subVaultFolderPath)
+                                val safeSubName = if (cleanName.isEmpty()) "Folder_${System.currentTimeMillis()}" else cleanName.replace("/", "_")
+                                val subVaultFolderPath = if (task.vaultFolderPath.isEmpty()) {
+                                    safeSubName
+                                } else {
+                                    "${task.vaultFolderPath}/$safeSubName"
+                                }
+                                onFolderDiscovered(subVaultFolderPath)
                                 queue.add(FolderImportTask(docId, subVaultFolderPath))
                             } else {
                                 val type = when {
                                     mimeType.startsWith("image/") -> MediaType.IMAGE
                                     mimeType.startsWith("video/") -> MediaType.VIDEO
                                     mimeType.startsWith("audio/") -> MediaType.AUDIO
-                                    else -> getMediaTypeFromFileName(name)
+                                    else -> getMediaTypeFromFileName(rawName)
                                 }
                                 if (type != null) {
                                     val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                                     try {
-                                        val item = vaultManager.importAndEncryptFile(fileUri, name, type, task.vaultFolderPath)
+                                        val item = vaultManager.importAndEncryptFile(fileUri, rawName, type, task.vaultFolderPath)
                                         if (item != null) {
-                                            onItemImported(name)
+                                            onItemImported(rawName)
                                         } else {
-                                            onItemFailed(name)
+                                            onItemFailed(rawName)
                                         }
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (_: Throwable) {
-                                        onItemFailed(name)
+                                        onItemFailed(rawName)
                                     }
                                 }
                             }
@@ -2353,14 +2376,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             val isDarkMode by vm.isDarkMode.collectAsState()
             val progressState by vm.operationProgressState.collectAsState()
+            val isSlideshowActive by vm.isSlideshowActive.collectAsState()
             val configuration = LocalConfiguration.current
 
             LaunchedEffect(configuration.orientation) {
                 updateSystemBarsForOrientation(this@MainActivity, configuration.orientation)
             }
 
-            DisposableEffect(progressState.isActive) {
-                if (progressState.isActive) {
+            DisposableEffect(progressState.isActive, isSlideshowActive) {
+                if (progressState.isActive || isSlideshowActive) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
