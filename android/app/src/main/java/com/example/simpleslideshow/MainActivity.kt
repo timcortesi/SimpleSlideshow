@@ -1182,7 +1182,9 @@ class VaultViewModel(private val context: Context) : ViewModel() {
     private var activeTaskJob: Job? = null
 
     val currentFolderItems: List<VaultMediaItem>
-        get() = _items.value.filter { it.folderPath == _currentFolderPath.value }
+        get() = _items.value
+            .filter { it.folderPath == _currentFolderPath.value }
+            .sortedWith(compareBy<VaultMediaItem, String>(String.CASE_INSENSITIVE_ORDER) { it.name }.thenBy { it.name })
 
     val subfoldersInCurrentPath: List<String>
         get() {
@@ -3438,7 +3440,8 @@ fun GalleryScreen(viewModel: VaultViewModel) {
             if (subfolders.isEmpty() && folderMediaItems.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Folder is empty.\nTap '+' to import or create a folder.\n(Pull down to refresh)",                        textAlign = TextAlign.Center,
+                        text = "Folder is empty.\nTap '+' to import or create a folder.\n(Pull down to refresh)",
+                        textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
