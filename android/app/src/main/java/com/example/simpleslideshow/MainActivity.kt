@@ -22,6 +22,7 @@ import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,21 +34,27 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -130,6 +137,11 @@ private fun rotateBitmapIfNeeded(bitmap: Bitmap, orientation: Int): Bitmap {
     }
 }
 
+private fun stripFileExtension(fileName: String): String {
+    val dotIndex = fileName.lastIndexOf('.')
+    return if (dotIndex > 0) fileName.substring(0, dotIndex) else fileName
+}
+
 private fun readFully(inputStream: InputStream, target: ByteArray): Int {
     var totalRead = 0
     while (totalRead < target.size) {
@@ -138,6 +150,30 @@ private fun readFully(inputStream: InputStream, target: ByteArray): Int {
         totalRead += r
     }
     return totalRead
+}
+
+private fun guessMimeTypeFromFileName(fileName: String): String {
+    val lower = fileName.lowercase()
+    return when {
+        lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+        lower.endsWith(".png") -> "image/png"
+        lower.endsWith(".gif") -> "image/gif"
+        lower.endsWith(".webp") -> "image/webp"
+        lower.endsWith(".heic") -> "image/heic"
+        lower.endsWith(".bmp") -> "image/bmp"
+        lower.endsWith(".mp4") || lower.endsWith(".m4v") -> "video/mp4"
+        lower.endsWith(".mov") -> "video/quicktime"
+        lower.endsWith(".mkv") -> "video/x-matroska"
+        lower.endsWith(".webm") -> "video/webm"
+        lower.endsWith(".avi") -> "video/x-msvideo"
+        lower.endsWith(".mp3") -> "audio/mpeg"
+        lower.endsWith(".wav") -> "audio/wav"
+        lower.endsWith(".m4a") -> "audio/mp4"
+        lower.endsWith(".flac") -> "audio/flac"
+        lower.endsWith(".aac") -> "audio/aac"
+        lower.endsWith(".ogg") -> "audio/ogg"
+        else -> "application/octet-stream"
+    }
 }
 
 // ==========================================
@@ -406,6 +442,16 @@ private data class FolderImportTask(
     val vaultFolderPath: String
 )
 
+private data class ExportFileEntry(
+    val item: VaultMediaItem,
+    val relativeFolderPath: String
+)
+
+data class BatchSelectionPayload(
+    val folders: List<String>,
+    val items: List<VaultMediaItem>
+)
+
 // ==========================================
 // 2. LIFO THUMBNAIL SCHEDULER
 // ==========================================
@@ -484,7 +530,7 @@ class VaultManager(private val context: Context) {
         context.getSharedPreferences("vault_prefs", Context.MODE_PRIVATE)
     val vaultDir = File(context.filesDir, "simple_slideshow_vault").apply { if (!exists()) mkdirs() }
     val thumbDir = File(context.filesDir, "simple_slideshow_thumbs").apply { if (!exists()) mkdirs() }
-    
+
     private var activeMasterKey: SecretKeySpec? = null
 
     fun getActiveMasterKey(): SecretKeySpec? = activeMasterKey
@@ -517,7 +563,7 @@ class VaultManager(private val context: Context) {
         return try {
             val salt = ByteArray(16).apply { SecureRandom().nextBytes(this) }
             val masterKeyBytes = ByteArray(32).apply { SecureRandom().nextBytes(this) }
-            
+
             val pinKey = derivePinKey(passphrase, salt)
             val encMasterKeyWithPin = encryptAESGCM(masterKeyBytes, pinKey)
 
@@ -1100,6 +1146,27 @@ class VaultViewModel(private val context: Context) : ViewModel() {
     private val _failedImports = MutableStateFlow<List<String>>(emptyList())
     val failedImports: StateFlow<List<String>> = _failedImports.asStateFlow()
 
+    private val _isSelectionMode = MutableStateFlow(false)
+    val isSelectionMode: StateFlow<Boolean> = _isSelectionMode.asStateFlow()
+
+    private val _selectedFolderNames = MutableStateFlow<Set<String>>(emptySet())
+    val selectedFolderNames: StateFlow<Set<String>> = _selectedFolderNames.asStateFlow()
+
+    private val _selectedItemIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedItemIds: StateFlow<Set<String>> = _selectedItemIds.asStateFlow()
+
+    private val _pendingExportConfirmation = MutableStateFlow<BatchSelectionPayload?>(null)
+    val pendingExportConfirmation: StateFlow<BatchSelectionPayload?> = _pendingExportConfirmation.asStateFlow()
+
+    private val _exportRequestReady = MutableStateFlow<BatchSelectionPayload?>(null)
+    val exportRequestReady: StateFlow<BatchSelectionPayload?> = _exportRequestReady.asStateFlow()
+
+    private val _pendingDeleteConfirmation = MutableStateFlow<BatchSelectionPayload?>(null)
+    val pendingDeleteConfirmation: StateFlow<BatchSelectionPayload?> = _pendingDeleteConfirmation.asStateFlow()
+
+    private val _pendingMoveSelection = MutableStateFlow<BatchSelectionPayload?>(null)
+    val pendingMoveSelection: StateFlow<BatchSelectionPayload?> = _pendingMoveSelection.asStateFlow()
+
     private val _thumbnailCache = mutableStateMapOf<String, Bitmap>()
     val thumbnailCache: Map<String, Bitmap> get() = _thumbnailCache
 
@@ -1144,13 +1211,494 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                 if (item.folderPath.isNotEmpty()) result.add(item.folderPath)
             }
             return result.sorted().map { path ->
-                val display = if (path.isEmpty()) "Root Folder" else path
+                val display = if (path.isEmpty()) "Root Folder" else "Root / ${path.replace("/", " / ")}"
                 Pair(path, display)
             }
         }
 
     val selectedItem: VaultMediaItem?
         get() = currentFolderItems.getOrNull(_selectedIndex.value)
+
+    fun enterSelectionMode(initialFolder: String? = null, initialItem: VaultMediaItem? = null) {
+        _isSelectionMode.value = true
+        val folders = mutableSetOf<String>()
+        val itemIds = mutableSetOf<String>()
+        if (initialFolder != null) folders.add(initialFolder)
+        if (initialItem != null) itemIds.add(initialItem.id)
+        _selectedFolderNames.value = folders
+        _selectedItemIds.value = itemIds
+    }
+
+    fun exitSelectionMode() {
+        _isSelectionMode.value = false
+        _selectedFolderNames.value = emptySet()
+        _selectedItemIds.value = emptySet()
+    }
+
+    fun toggleFolderSelection(folderName: String) {
+        if (!_isSelectionMode.value) {
+            enterSelectionMode(initialFolder = folderName)
+            return
+        }
+        val next = _selectedFolderNames.value.toMutableSet()
+        if (!next.add(folderName)) {
+            next.remove(folderName)
+        }
+        _selectedFolderNames.value = next
+        if (next.isEmpty() && _selectedItemIds.value.isEmpty()) {
+            _isSelectionMode.value = false
+        }
+    }
+
+    fun toggleItemSelection(item: VaultMediaItem) {
+        if (!_isSelectionMode.value) {
+            enterSelectionMode(initialItem = item)
+            return
+        }
+        val next = _selectedItemIds.value.toMutableSet()
+        if (!next.add(item.id)) {
+            next.remove(item.id)
+        }
+        _selectedItemIds.value = next
+        if (next.isEmpty() && _selectedFolderNames.value.isEmpty()) {
+            _isSelectionMode.value = false
+        }
+    }
+
+    fun selectAllInCurrentFolder() {
+        _isSelectionMode.value = true
+        _selectedFolderNames.value = subfoldersInCurrentPath.toSet()
+        _selectedItemIds.value = currentFolderItems.map { it.id }.toSet()
+    }
+
+    private fun buildCurrentSelectionPayload(): BatchSelectionPayload? {
+        val folders = _selectedFolderNames.value.toList().sorted()
+        val items = currentFolderItems.filter { it.id in _selectedItemIds.value }
+        if (folders.isEmpty() && items.isEmpty()) return null
+        return BatchSelectionPayload(folders = folders, items = items)
+    }
+
+    fun requestExportForSelection() {
+        val payload = buildCurrentSelectionPayload() ?: return
+        _pendingExportConfirmation.value = payload
+    }
+
+    fun dismissExportConfirmation() {
+        _pendingExportConfirmation.value = null
+    }
+
+    fun confirmExportSelection() {
+        val request = _pendingExportConfirmation.value ?: return
+        _pendingExportConfirmation.value = null
+        _exportRequestReady.value = request
+    }
+
+    fun clearExportRequestReady() {
+        _exportRequestReady.value = null
+    }
+
+    fun requestDeleteForSelection() {
+        val payload = buildCurrentSelectionPayload() ?: return
+        _pendingDeleteConfirmation.value = payload
+    }
+
+    fun dismissDeleteConfirmation() {
+        _pendingDeleteConfirmation.value = null
+    }
+
+    fun requestMoveForSelection() {
+        val payload = buildCurrentSelectionPayload() ?: return
+        _pendingMoveSelection.value = payload
+    }
+
+    fun dismissMoveSelection() {
+        _pendingMoveSelection.value = null
+    }
+
+    fun executeBatchDelete(payload: BatchSelectionPayload) {
+        _pendingDeleteConfirmation.value = null
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch(Dispatchers.IO) {
+            _operationProgressState.value = OperationProgressState(
+                isActive = true,
+                title = "Deleting Selection",
+                currentItemName = "Preparing deletion...",
+                processedCount = 0,
+                totalCount = 0,
+                isIndeterminate = true,
+                isCancellable = false
+            )
+
+            try {
+                val baseFolder = _currentFolderPath.value
+                val itemsToDelete = mutableSetOf<VaultMediaItem>()
+                itemsToDelete.addAll(payload.items)
+
+                val folderPathsToRemove = mutableSetOf<String>()
+                for (subfolderName in payload.folders) {
+                    val fullFolderPath = if (baseFolder.isEmpty()) subfolderName else "$baseFolder/$subfolderName"
+                    folderPathsToRemove.add(fullFolderPath)
+                    _items.value.filterTo(itemsToDelete) {
+                        it.folderPath == fullFolderPath || it.folderPath.startsWith("$fullFolderPath/")
+                    }
+                    _customFolders.value.filterTo(folderPathsToRemove) {
+                        it.startsWith("$fullFolderPath/")
+                    }
+                }
+
+                val deleteList = itemsToDelete.toList()
+                val total = deleteList.size
+                var processed = 0
+
+                for (item in deleteList) {
+                    currentCoroutineContext().ensureActive()
+                    _operationProgressState.value = OperationProgressState(
+                        isActive = true,
+                        title = "Deleting Selection",
+                        currentItemName = item.name,
+                        processedCount = processed,
+                        totalCount = total,
+                        isIndeterminate = total == 0,
+                        isCancellable = false
+                    )
+                    vaultManager.deleteMediaItem(item)
+                    _thumbnailCache.remove(item.id)?.let { if (!it.isRecycled) it.recycle() }
+                    cancelThumbnailRequest(item.id)
+                    processed++
+                }
+
+                for (folderPath in folderPathsToRemove) {
+                    vaultManager.removeCustomFolder(folderPath)
+                }
+
+                loadVaultItems()
+                withContext(Dispatchers.Main) {
+                    exitSelectionMode()
+                    Toast.makeText(
+                        context,
+                        "Deleted ${payload.folders.size} folder(s) and $processed file(s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                _operationProgressState.value = OperationProgressState(isActive = false)
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                _operationProgressState.value = OperationProgressState(
+                    isActive = true,
+                    title = "Deletion Error",
+                    errorMessage = e.localizedMessage ?: "An error occurred while deleting selection."
+                )
+            }
+        }
+    }
+
+    fun executeBatchMove(payload: BatchSelectionPayload, targetFolderPath: String) {
+        _pendingMoveSelection.value = null
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch(Dispatchers.IO) {
+            _operationProgressState.value = OperationProgressState(
+                isActive = true,
+                title = "Moving Selection",
+                currentItemName = "Preparing move...",
+                processedCount = 0,
+                totalCount = 0,
+                isIndeterminate = true,
+                isCancellable = false
+            )
+
+            try {
+                val baseFolder = _currentFolderPath.value
+                val itemsToMove = mutableSetOf<VaultMediaItem>()
+                itemsToMove.addAll(payload.items)
+
+                for (subfolderName in payload.folders) {
+                    val sourceFolderFullPath = if (baseFolder.isEmpty()) subfolderName else "$baseFolder/$subfolderName"
+                    val destSubfolderRoot = if (targetFolderPath.isEmpty()) subfolderName else "$targetFolderPath/$subfolderName"
+                    vaultManager.addCustomFolder(destSubfolderRoot)
+
+                    _customFolders.value
+                        .filter { it.startsWith("$sourceFolderFullPath/") }
+                        .forEach { nestedSource ->
+                            val suffix = nestedSource.removePrefix("$sourceFolderFullPath/")
+                            vaultManager.addCustomFolder("$destSubfolderRoot/$suffix")
+                        }
+
+                    _items.value
+                        .filter { it.folderPath == sourceFolderFullPath || it.folderPath.startsWith("$sourceFolderFullPath/") }
+                        .forEach { nestedItem ->
+                            itemsToMove.add(nestedItem)
+                        }
+                }
+
+                val moveList = itemsToMove.toList()
+                val total = moveList.size
+                var processed = 0
+                val failedList = mutableListOf<String>()
+
+                for (item in moveList) {
+                    currentCoroutineContext().ensureActive()
+                    _operationProgressState.value = OperationProgressState(
+                        isActive = true,
+                        title = "Moving Selection",
+                        currentItemName = item.name,
+                        processedCount = processed,
+                        totalCount = total,
+                        isIndeterminate = total == 0,
+                        isCancellable = false
+                    )
+
+                    val matchedSourceFolder = payload.folders.firstOrNull { subfolderName ->
+                        val sourceFull = if (baseFolder.isEmpty()) subfolderName else "$baseFolder/$subfolderName"
+                        item.folderPath == sourceFull || item.folderPath.startsWith("$sourceFull/")
+                    }
+
+                    val destinationForItem = if (matchedSourceFolder != null) {
+                        val sourceFull = if (baseFolder.isEmpty()) matchedSourceFolder else "$baseFolder/$matchedSourceFolder"
+                        val destRoot = if (targetFolderPath.isEmpty()) matchedSourceFolder else "$targetFolderPath/$matchedSourceFolder"
+                        val suffix = item.folderPath.removePrefix(sourceFull).trim('/')
+                        if (suffix.isEmpty()) destRoot else "$destRoot/$suffix"
+                    } else {
+                        targetFolderPath
+                    }
+
+                    if (destinationForItem != item.folderPath) {
+                        val ok = vaultManager.updateItemFolder(item, destinationForItem)
+                        if (ok) {
+                            withContext(Dispatchers.Main) {
+                                _thumbnailCache.remove(item.id)?.let { if (!it.isRecycled) it.recycle() }
+                            }
+                            processed++
+                        } else {
+                            failedList.add(item.name)
+                        }
+                    } else {
+                        processed++
+                    }
+                }
+
+                for (subfolderName in payload.folders) {
+                    val sourceFolderFullPath = if (baseFolder.isEmpty()) subfolderName else "$baseFolder/$subfolderName"
+                    if (sourceFolderFullPath != targetFolderPath && !targetFolderPath.startsWith("$sourceFolderFullPath/")) {
+                        vaultManager.removeCustomFolder(sourceFolderFullPath)
+                    }
+                }
+
+                loadVaultItems()
+                withContext(Dispatchers.Main) {
+                    exitSelectionMode()
+                    if (failedList.isNotEmpty()) {
+                        _failedImports.value = failedList
+                    }
+                    Toast.makeText(
+                        context,
+                        "Moved $processed item(s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                _operationProgressState.value = OperationProgressState(isActive = false)
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                _operationProgressState.value = OperationProgressState(
+                    isActive = true,
+                    title = "Move Error",
+                    errorMessage = e.localizedMessage ?: "An error occurred while moving selection."
+                )
+            }
+        }
+    }
+
+    fun exportSelectionToTreeUri(context: Context, treeUri: Uri, request: BatchSelectionPayload) {
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch(Dispatchers.IO) {
+            _operationProgressState.value = OperationProgressState(
+                isActive = true,
+                title = "Exporting Decrypted Files",
+                currentItemName = "Preparing export...",
+                processedCount = 0,
+                totalCount = 0,
+                isIndeterminate = true,
+                isCancellable = true
+            )
+            val failedList = mutableListOf<String>()
+            try {
+                try {
+                    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    context.contentResolver.takePersistableUriPermission(treeUri, flags)
+                } catch (_: Throwable) {}
+
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val folderDocIdCache = mutableMapOf<String, String>()
+                folderDocIdCache[""] = rootDocId
+
+                val entries = mutableListOf<ExportFileEntry>()
+
+                for (item in request.items) {
+                    entries.add(ExportFileEntry(item = item, relativeFolderPath = ""))
+                }
+
+                val currentBase = _currentFolderPath.value
+                for (subfolderName in request.folders) {
+                    val vaultFolderFullPath = if (currentBase.isEmpty()) subfolderName else "$currentBase/$subfolderName"
+                    collectFolderExportEntries(
+                        vaultFolderFullPath = vaultFolderFullPath,
+                        relativeRootName = subfolderName,
+                        outEntries = entries
+                    )
+                }
+
+                val total = entries.size
+                var exportedCount = 0
+
+                if (total == 0) {
+                    for (subfolderName in request.folders) {
+                        currentCoroutineContext().ensureActive()
+                        ensureExportSubfolder(context, treeUri, subfolderName, folderDocIdCache)
+                    }
+                } else {
+                    for (entry in entries) {
+                        currentCoroutineContext().ensureActive()
+                        _operationProgressState.value = OperationProgressState(
+                            isActive = true,
+                            title = "Exporting Decrypted Files",
+                            currentItemName = entry.item.name,
+                            processedCount = exportedCount,
+                            totalCount = total,
+                            isIndeterminate = false,
+                            isCancellable = true
+                        )
+
+                        val parentDocId = if (entry.relativeFolderPath.isEmpty()) {
+                            rootDocId
+                        } else {
+                            ensureExportSubfolder(context, treeUri, entry.relativeFolderPath, folderDocIdCache)
+                        }
+
+                        val ok = writeDecryptedItemToTreeFolder(
+                            context = context,
+                            treeUri = treeUri,
+                            parentDocId = parentDocId,
+                            item = entry.item
+                        )
+                        if (ok) {
+                            exportedCount++
+                        } else {
+                            failedList.add(entry.item.name)
+                        }
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    exitSelectionMode()
+                    if (failedList.isNotEmpty()) {
+                        _failedImports.value = failedList
+                    }
+                    Toast.makeText(
+                        context,
+                        "Exported $exportedCount decrypted file(s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                _operationProgressState.value = OperationProgressState(isActive = false)
+            } catch (e: CancellationException) {
+                withContext(Dispatchers.Main) {
+                    if (failedList.isNotEmpty()) {
+                        _failedImports.value = failedList
+                    }
+                    Toast.makeText(context, "Export cancelled", Toast.LENGTH_SHORT).show()
+                }
+                _operationProgressState.value = OperationProgressState(isActive = false)
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) {
+                    if (failedList.isNotEmpty()) {
+                        _failedImports.value = failedList
+                    }
+                }
+                _operationProgressState.value = OperationProgressState(
+                    isActive = true,
+                    title = "Export Error",
+                    errorMessage = e.localizedMessage ?: "Failed to export decrypted files."
+                )
+            }
+        }
+    }
+
+    private fun collectFolderExportEntries(
+        vaultFolderFullPath: String,
+        relativeRootName: String,
+        outEntries: MutableList<ExportFileEntry>
+    ) {
+        val matchingItems = _items.value.filter {
+            it.folderPath == vaultFolderFullPath || it.folderPath.startsWith("$vaultFolderFullPath/")
+        }
+
+        for (item in matchingItems) {
+            val suffix = item.folderPath.removePrefix(vaultFolderFullPath).trim('/')
+            val relPath = if (suffix.isEmpty()) relativeRootName else "$relativeRootName/$suffix"
+            outEntries.add(ExportFileEntry(item = item, relativeFolderPath = relPath))
+        }
+    }
+
+    private fun ensureExportSubfolder(
+        context: Context,
+        treeUri: Uri,
+        relativePath: String,
+        cache: MutableMap<String, String>
+    ): String {
+        cache[relativePath]?.let { return it }
+        val parts = relativePath.split("/").filter { it.isNotBlank() }
+        var currentRel = ""
+        var parentId = cache[""] ?: DocumentsContract.getTreeDocumentId(treeUri)
+
+        for (part in parts) {
+            currentRel = if (currentRel.isEmpty()) part else "$currentRel/$part"
+            val existingId = cache[currentRel]
+            if (existingId != null) {
+                parentId = existingId
+            } else {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+                val createdUri = DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parentUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    part
+                ) ?: throw IOException("Could not create folder '$part'")
+                val createdDocId = DocumentsContract.getDocumentId(createdUri)
+                cache[currentRel] = createdDocId
+                parentId = createdDocId
+            }
+        }
+        return parentId
+    }
+
+    private fun writeDecryptedItemToTreeFolder(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        item: VaultMediaItem
+    ): Boolean {
+        val decBytes = vaultManager.decryptToByteArray(item.file) ?: return false
+        return try {
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val mimeType = guessMimeTypeFromFileName(item.name)
+            val targetUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentUri,
+                mimeType,
+                item.name
+            ) ?: return false
+
+            context.contentResolver.openOutputStream(targetUri, "wt")?.use { outStream ->
+                outStream.write(decBytes)
+                outStream.flush()
+                true
+            } ?: false
+        } catch (e: Throwable) {
+            Log.e("VaultViewModel", "Failed exporting ${item.name}: ${e.localizedMessage}", e)
+            false
+        } finally {
+            decBytes.fill(0)
+        }
+    }
 
     fun dismissFailedImportsDialog() {
         _failedImports.value = emptyList()
@@ -1262,6 +1810,7 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                     _items.value = emptyList()
                     _customFolders.value = emptySet()
                     _currentFolderPath.value = ""
+                    exitSelectionMode()
                     _thumbnailCache.values.forEach { if (!it.isRecycled) it.recycle() }
                     _thumbnailCache.clear()
                     _operationProgressState.value = OperationProgressState(isActive = false)
@@ -1285,6 +1834,11 @@ class VaultViewModel(private val context: Context) : ViewModel() {
 
     fun lockVault() {
         vaultManager.lockVault()
+        exitSelectionMode()
+        _pendingExportConfirmation.value = null
+        _exportRequestReady.value = null
+        _pendingDeleteConfirmation.value = null
+        _pendingMoveSelection.value = null
         _thumbnailCache.values.forEach { try { if (!it.isRecycled) it.recycle() } catch (_: Throwable) {} }
         _thumbnailCache.clear()
         _currentScreen.value = AppScreen.PIN_ENTRY
@@ -1343,80 +1897,26 @@ class VaultViewModel(private val context: Context) : ViewModel() {
     }
 
     fun navigateToFolder(subfolderName: String) {
+        exitSelectionMode()
         val newPath = if (_currentFolderPath.value.isEmpty()) subfolderName else "${_currentFolderPath.value}/$subfolderName"
         _currentFolderPath.value = newPath
         _selectedIndex.value = 0
     }
 
+    fun navigateToBreadcrumbPath(targetPath: String) {
+        if (targetPath == _currentFolderPath.value) return
+        exitSelectionMode()
+        _currentFolderPath.value = targetPath
+        _selectedIndex.value = 0
+    }
+
     fun navigateUpFolder() {
+        exitSelectionMode()
         val current = _currentFolderPath.value
         if (current.isEmpty()) return
         val parent = current.substringBeforeLast("/", "")
         _currentFolderPath.value = parent
         _selectedIndex.value = 0
-    }
-
-    fun deleteFolder(subfolderName: String) {
-        activeTaskJob?.cancel()
-        activeTaskJob = viewModelScope.launch(Dispatchers.IO) {
-            val folderPathToDelete = if (_currentFolderPath.value.isEmpty()) subfolderName else "${_currentFolderPath.value}/$subfolderName"
-            
-            _operationProgressState.value = OperationProgressState(
-                isActive = true,
-                title = "Deleting Folder",
-                currentItemName = "Scanning files in '$subfolderName'...",
-                processedCount = 0,
-                totalCount = 0,
-                isIndeterminate = true,
-                isCancellable = false
-            )
-
-            try {
-                val itemsToDelete = _items.value.filter {
-                    it.folderPath == folderPathToDelete || it.folderPath.startsWith("$folderPathToDelete/")
-                }
-
-                val total = itemsToDelete.size
-                var count = 0
-
-                for (item in itemsToDelete) {
-                    currentCoroutineContext().ensureActive()
-                    _operationProgressState.value = OperationProgressState(
-                        isActive = true,
-                        title = "Deleting Folder '$subfolderName'",
-                        currentItemName = item.name,
-                        processedCount = count,
-                        totalCount = total,
-                        isIndeterminate = false,
-                        isCancellable = false
-                    )
-
-                    vaultManager.deleteMediaItem(item)
-                    _thumbnailCache.remove(item.id)?.let { if (!it.isRecycled) it.recycle() }
-                    count++
-                }
-
-                vaultManager.removeCustomFolder(folderPathToDelete)
-                loadVaultItems()
-
-                _operationProgressState.value = OperationProgressState(isActive = false)
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                _operationProgressState.value = OperationProgressState(
-                    isActive = true,
-                    title = "Deletion Error",
-                    errorMessage = e.localizedMessage ?: "An error occurred while deleting folder '$subfolderName'."
-                )
-            }
-        }
-    }
-
-    fun moveItemToFolder(item: VaultMediaItem, targetFolderPath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (vaultManager.updateItemFolder(item, targetFolderPath)) {
-                loadVaultItems()
-            }
-        }
     }
 
     private fun getDirectoryNameFromTreeUri(context: Context, treeUri: Uri): String {
@@ -1641,7 +2141,7 @@ class VaultViewModel(private val context: Context) : ViewModel() {
                     currentCoroutineContext().ensureActive()
                     val name = getFileNameFromUri(context, uri) ?: "Import_${System.currentTimeMillis()}_$count"
                     val type = getMediaTypeFromUri(context, uri)
-                    
+
                     _operationProgressState.value = OperationProgressState(
                         isActive = true,
                         title = "Importing Files",
@@ -1745,6 +2245,7 @@ class VaultViewModel(private val context: Context) : ViewModel() {
     }
 
     fun selectItemAndOpenSlideshow(index: Int) {
+        exitSelectionMode()
         _selectedIndex.value = index
         _isManualTransition.value = false
         _currentScreen.value = AppScreen.SLIDESHOW
@@ -1837,7 +2338,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableImmersiveMode(this)
 
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
@@ -1847,11 +2347,17 @@ class MainActivity : ComponentActivity() {
         val vm = VaultViewModel(applicationContext)
         vaultViewModel = vm
 
+        updateSystemBarsForOrientation(this, resources.configuration.orientation)
         handleIncomingShareIntent(intent, vm)
 
         setContent {
             val isDarkMode by vm.isDarkMode.collectAsState()
             val progressState by vm.operationProgressState.collectAsState()
+            val configuration = LocalConfiguration.current
+
+            LaunchedEffect(configuration.orientation) {
+                updateSystemBarsForOrientation(this@MainActivity, configuration.orientation)
+            }
 
             DisposableEffect(progressState.isActive) {
                 if (progressState.isActive) {
@@ -1874,9 +2380,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateSystemBarsForOrientation(this, newConfig.orientation)
+    }
+
     override fun onResume() {
         super.onResume()
         vaultViewModel?.isPickerActive = false
+        updateSystemBarsForOrientation(this, resources.configuration.orientation)
     }
 
     override fun onPause() {
@@ -1911,22 +2423,20 @@ class MainActivity : ComponentActivity() {
 
         when (intent.action) {
             Intent.ACTION_SEND -> {
-                var uri: Uri? = null
-                if (android.os.Build.VERSION.SDK_INT >= 33) {
-                    uri = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                val uri = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
-                    uri = intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
                 }
                 if (uri != null) {
                     uris.add(uri)
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
-                var uriList: List<*>? = null
-                if (android.os.Build.VERSION.SDK_INT >= 33) {
-                    uriList = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                val uriList = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
-                    uriList = intent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
+                    intent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
                 }
                 if (uriList != null) {
                     for (item in uriList) {
@@ -1943,19 +2453,74 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun enableImmersiveMode(activity: Activity) {
+    private fun updateSystemBarsForOrientation(activity: Activity, orientation: Int) {
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
         val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+
+        if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 }
 
 @Composable
 fun SimpleSlideshowApp(viewModel: VaultViewModel) {
+    val context = LocalContext.current
+    val activity = context as? Activity
     val screen by viewModel.currentScreen.collectAsState()
     val progressState by viewModel.operationProgressState.collectAsState()
     val failedImports by viewModel.failedImports.collectAsState()
+    val pendingExport by viewModel.pendingExportConfirmation.collectAsState()
+    val exportReady by viewModel.exportRequestReady.collectAsState()
+    val pendingDelete by viewModel.pendingDeleteConfirmation.collectAsState()
+    val pendingMove by viewModel.pendingMoveSelection.collectAsState()
+    val isSelectionMode by viewModel.isSelectionMode.collectAsState()
+    val currentFolderPath by viewModel.currentFolderPath.collectAsState()
+
+    var activeExportRequest by remember { mutableStateOf<BatchSelectionPayload?>(null) }
+
+    val exportTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        viewModel.isPickerActive = false
+        val req = activeExportRequest
+        activeExportRequest = null
+        if (treeUri != null && req != null) {
+            viewModel.exportSelectionToTreeUri(context, treeUri, req)
+        }
+    }
+
+    LaunchedEffect(exportReady) {
+        val req = exportReady
+        if (req != null) {
+            activeExportRequest = req
+            viewModel.clearExportRequestReady()
+            viewModel.isPickerActive = true
+            exportTreeLauncher.launch(null)
+        }
+    }
+
+    when (screen) {
+        AppScreen.PIN_ENTRY -> {}
+        AppScreen.GALLERY -> {
+            BackHandler(enabled = isSelectionMode || currentFolderPath.isNotEmpty()) {
+                if (isSelectionMode) {
+                    viewModel.exitSelectionMode()
+                } else if (currentFolderPath.isNotEmpty()) {
+                    viewModel.navigateUpFolder()
+                }
+            }
+        }
+        AppScreen.SLIDESHOW -> {
+            BackHandler(enabled = true) {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                viewModel.exitSlideshow()
+            }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedContent(targetState = screen, label = "ScreenTransition") { targetScreen ->
@@ -1964,6 +2529,36 @@ fun SimpleSlideshowApp(viewModel: VaultViewModel) {
                 AppScreen.GALLERY -> GalleryScreen(viewModel)
                 AppScreen.SLIDESHOW -> SlideshowScreen(viewModel)
             }
+        }
+
+        val currentPendingExport = pendingExport
+        if (currentPendingExport != null) {
+            ExportConfirmationDialog(
+                request = currentPendingExport,
+                onConfirm = { viewModel.confirmExportSelection() },
+                onDismiss = { viewModel.dismissExportConfirmation() }
+            )
+        }
+
+        val currentPendingDelete = pendingDelete
+        if (currentPendingDelete != null) {
+            BatchDeleteConfirmationDialog(
+                payload = currentPendingDelete,
+                onConfirm = { viewModel.executeBatchDelete(currentPendingDelete) },
+                onDismiss = { viewModel.dismissDeleteConfirmation() }
+            )
+        }
+
+        val currentPendingMove = pendingMove
+        if (currentPendingMove != null) {
+            BatchMoveDestinationDialog(
+                payload = currentPendingMove,
+                destinations = viewModel.allAvailableFolderPaths,
+                onSelectDestination = { targetPath ->
+                    viewModel.executeBatchMove(currentPendingMove, targetPath)
+                },
+                onDismiss = { viewModel.dismissMoveSelection() }
+            )
         }
 
         if (progressState.isActive) {
@@ -1984,6 +2579,185 @@ fun SimpleSlideshowApp(viewModel: VaultViewModel) {
 }
 
 @Composable
+fun BatchDeleteConfirmationDialog(
+    payload: BatchSelectionPayload,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.DeleteForever,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(32.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Delete Selected Items?",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Text(
+                text = "Permanently delete ${payload.folders.size} folder(s) and ${payload.items.size} file(s) from the vault? This cannot be undone.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+            ) {
+                Text("Delete")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+fun BatchMoveDestinationDialog(
+    payload: BatchSelectionPayload,
+    destinations: List<Pair<String, String>>,
+    onSelectDestination: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(32.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Move ${payload.folders.size} Folder(s), ${payload.items.size} File(s)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp)
+            ) {
+                Text(
+                    text = "Select destination folder:",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(destinations) { (targetPath, displayLabel) ->
+                        Surface(
+                            onClick = { onSelectDestination(targetPath) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (targetPath.isEmpty()) Icons.Default.Home else Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = displayLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+fun ExportConfirmationDialog(
+    request: BatchSelectionPayload,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.FileUpload,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(32.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Export Decrypted Files?",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Selected ${request.folders.size} folder(s) and ${request.items.size} file(s).",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "Files will be decrypted and written with their original filenames to the folder you choose next. Once exported outside the vault, those copies are no longer encrypted by the app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text("Choose Destination")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
 fun FailedImportsDialog(
     failedFiles: List<String>,
     onDismiss: () -> Unit
@@ -2000,7 +2774,7 @@ fun FailedImportsDialog(
         },
         title = {
             Text(
-                text = "Failed Imports (${failedFiles.size})",
+                text = "Failed Items (${failedFiles.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center
@@ -2009,7 +2783,7 @@ fun FailedImportsDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "The following file(s) could not be imported:",
+                    text = "The following item(s) could not be processed:",
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
@@ -2041,7 +2815,7 @@ fun FailedImportsDialog(
                                 Text(
                                     text = filename,
                                     style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
@@ -2106,7 +2880,7 @@ fun OperationProgressOverlay(
                         Text(
                             text = progressState.currentItemName,
                             style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(bottom = 12.dp)
@@ -2245,7 +3019,6 @@ fun PullToRefreshLayout(
 // 6. UI SCREENS & COMPONENTS
 // ==========================================
 
-
 @Composable
 fun PinScreen(viewModel: VaultViewModel) {
     val context = LocalContext.current
@@ -2257,6 +3030,8 @@ fun PinScreen(viewModel: VaultViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -2358,6 +3133,72 @@ fun PinScreen(viewModel: VaultViewModel) {
     }
 }
 
+private data class BreadcrumbNode(
+    val label: String,
+    val targetPath: String
+)
+
+@Composable
+private fun ClickableBreadcrumbBar(
+    currentFolderPath: String,
+    onNavigate: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val crumbs = remember(currentFolderPath) {
+        val list = mutableListOf(BreadcrumbNode(label = "Root", targetPath = ""))
+        if (currentFolderPath.isNotEmpty()) {
+            val segments = currentFolderPath.split("/").filter { it.isNotEmpty() }
+            var accum = ""
+            for (seg in segments) {
+                accum = if (accum.isEmpty()) seg else "$accum/$seg"
+                list.add(BreadcrumbNode(label = seg, targetPath = accum))
+            }
+        }
+        list
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(crumbs.size) {
+        if (crumbs.isNotEmpty()) {
+            listState.animateScrollToItem(crumbs.lastIndex)
+        }
+    }
+
+    LazyRow(
+        state = listState,
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+    ) {
+        itemsIndexed(crumbs) { index, crumb ->
+            val isLast = index == crumbs.lastIndex
+            if (index > 0) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .padding(horizontal = 1.dp)
+                )
+            }
+            Text(
+                text = crumb.label,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                color = if (isLast) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(max = 180.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = !isLast) { onNavigate(crumb.targetPath) }
+                    .padding(horizontal = 4.dp, vertical = 6.dp)
+            )
+        }
+    }
+}
+
 @Composable
 fun GalleryScreen(viewModel: VaultViewModel) {
     val currentFolderPath by viewModel.currentFolderPath.collectAsState()
@@ -2365,6 +3206,9 @@ fun GalleryScreen(viewModel: VaultViewModel) {
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val items by viewModel.items.collectAsState()
     val customFolders by viewModel.customFolders.collectAsState()
+    val isSelectionMode by viewModel.isSelectionMode.collectAsState()
+    val selectedFolderNames by viewModel.selectedFolderNames.collectAsState()
+    val selectedItemIds by viewModel.selectedItemIds.collectAsState()
     val context = LocalContext.current
 
     val subfolders = remember(currentFolderPath, items, customFolders) {
@@ -2374,11 +3218,9 @@ fun GalleryScreen(viewModel: VaultViewModel) {
         viewModel.currentFolderItems
     }
 
-    var showImportMenu by remember { mutableStateOf(false) }
+    var showPlusMenu by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var newFolderNameText by remember { mutableStateOf("") }
-    var folderToDelete by remember { mutableStateOf<String?>(null) }
-    var itemToMove by remember { mutableStateOf<VaultMediaItem?>(null) }
 
     val fileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
@@ -2398,86 +3240,173 @@ fun GalleryScreen(viewModel: VaultViewModel) {
         }
     }
 
+    val selectedCount = selectedFolderNames.size + selectedItemIds.size
+
     PullToRefreshLayout(
         isRefreshing = isRefreshing,
         onRefresh = { viewModel.refreshVault() },
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            if (isSelectionMode) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (currentFolderPath.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.navigateUpFolder() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                    }
-                    val pathDisplay = if (currentFolderPath.isEmpty()) "Root" else "Root / ${currentFolderPath.replace("/", " / ")}"
                     Text(
-                        text = pathDisplay,
+                        text = "$selectedCount selected",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        TextButton(
+                            onClick = { viewModel.selectAllInCurrentFolder() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                "All",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.requestExportForSelection() },
+                            enabled = selectedCount > 0
+                        ) {
+                            Icon(
+                                Icons.Default.FileUpload,
+                                contentDescription = "Export Selected",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.requestMoveForSelection() },
+                            enabled = selectedCount > 0
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.DriveFileMove,
+                                contentDescription = "Move Selected",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.requestDeleteForSelection() },
+                            enabled = selectedCount > 0
+                        ) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Delete Selected",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
                 }
-
+            } else {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box {
-                        Button(
-                            onClick = { showImportMenu = true },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ClickableBreadcrumbBar(
+                        currentFolderPath = currentFolderPath,
+                        onNavigate = { targetPath -> viewModel.navigateToBreadcrumbPath(targetPath) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 6.dp)
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(0.dp)
+                    ) {
+                        IconButton(
+                            onClick = { viewModel.enterSelectionMode() },
+                            enabled = subfolders.isNotEmpty() || folderMediaItems.isNotEmpty()
                         ) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Import")
+                            Icon(Icons.Default.Checklist, contentDescription = "Select Items")
                         }
 
-                        DropdownMenu(
-                            expanded = showImportMenu,
-                            onDismissRequest = { showImportMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Import Files") },
-                                leadingIcon = { Icon(Icons.Default.InsertDriveFile, contentDescription = null) },
-                                onClick = {
-                                    showImportMenu = false
-                                    viewModel.isPickerActive = true
-                                    fileLauncher.launch("*/*")
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Import Folder") },
-                                leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
-                                onClick = {
-                                    showImportMenu = false
-                                    viewModel.isPickerActive = true
-                                    folderLauncher.launch(null)
-                                }
+                        Box {
+                            IconButton(onClick = { showPlusMenu = true }) {
+                                Icon(Icons.Default.Add, contentDescription = "Add")
+                            }
+
+                            DropdownMenu(
+                                expanded = showPlusMenu,
+                                onDismissRequest = { showPlusMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Import Files") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.InsertDriveFile,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showPlusMenu = false
+                                        viewModel.isPickerActive = true
+                                        fileLauncher.launch("*/*")
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Import Folder") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.FolderOpen,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showPlusMenu = false
+                                        viewModel.isPickerActive = true
+                                        folderLauncher.launch(null)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("New Folder") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.CreateNewFolder,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showPlusMenu = false
+                                        newFolderNameText = ""
+                                        showCreateFolderDialog = true
+                                    }
+                                )
+                            }
+                        }
+
+                        IconButton(onClick = { viewModel.toggleDarkMode() }) {
+                            Icon(
+                                if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                contentDescription = "Toggle Theme"
                             )
                         }
-                    }
-
-                    IconButton(onClick = { showCreateFolderDialog = true }) {
-                        Icon(Icons.Default.CreateNewFolder, contentDescription = "New Subfolder")
-                    }
-
-                    IconButton(onClick = { viewModel.toggleDarkMode() }) {
-                        Icon(
-                            if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Toggle Theme"
-                        )
                     }
                 }
             }
@@ -2485,8 +3414,7 @@ fun GalleryScreen(viewModel: VaultViewModel) {
             if (subfolders.isEmpty() && folderMediaItems.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Folder is empty.\nTap 'Import' or create a subfolder.\n(Pull down to refresh)",
-                        textAlign = TextAlign.Center,
+                        text = "Folder is empty.\nTap '+' to import or create a folder.\n(Pull down to refresh)",                        textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -2499,22 +3427,39 @@ fun GalleryScreen(viewModel: VaultViewModel) {
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(subfolders) { subfolderName ->
+                        val isSelected = subfolderName in selectedFolderNames
                         FolderCard(
                             folderName = subfolderName,
-                            onClick = { viewModel.navigateToFolder(subfolderName) },
-                            onDelete = { folderToDelete = subfolderName }
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    viewModel.toggleFolderSelection(subfolderName)
+                                } else {
+                                    viewModel.navigateToFolder(subfolderName)
+                                }
+                            },
+                            onLongClick = { viewModel.toggleFolderSelection(subfolderName) }
                         )
                     }
 
                     itemsIndexed(folderMediaItems) { index, item ->
+                        val isSelected = item.id in selectedItemIds
                         GalleryCard(
                             item = item,
                             thumbnail = viewModel.thumbnailCache[item.id],
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
                             onRequestThumbnail = { viewModel.requestThumbnail(it) },
                             onCancelThumbnail = { viewModel.cancelThumbnailRequest(it) },
-                            onClick = { viewModel.selectItemAndOpenSlideshow(index) },
-                            onMove = { itemToMove = item },
-                            onDelete = { viewModel.deleteItem(item) }
+                            onClick = {
+                                if (isSelectionMode) {
+                                    viewModel.toggleItemSelection(item)
+                                } else {
+                                    viewModel.selectItemAndOpenSlideshow(index)
+                                }
+                            },
+                            onLongClick = { viewModel.toggleItemSelection(item) }
                         )
                     }
                 }
@@ -2525,7 +3470,7 @@ fun GalleryScreen(viewModel: VaultViewModel) {
     if (showCreateFolderDialog) {
         AlertDialog(
             onDismissRequest = { showCreateFolderDialog = false },
-            title = { Text("Create Subfolder") },
+            title = { Text("New Folder") },
             text = {
                 OutlinedTextField(
                     value = newFolderNameText,
@@ -2550,73 +3495,26 @@ fun GalleryScreen(viewModel: VaultViewModel) {
             }
         )
     }
-
-    val currentFolderToDelete = folderToDelete
-    if (currentFolderToDelete != null) {
-        AlertDialog(
-            onDismissRequest = { folderToDelete = null },
-            title = { Text("Delete Folder '$currentFolderToDelete'?") },
-            text = { Text("This will permanently delete the folder and all encrypted files inside it.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.deleteFolder(currentFolderToDelete)
-                        folderToDelete = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { folderToDelete = null }) { Text("Cancel") }
-            }
-        )
-    }
-
-    val currentItemToMove = itemToMove
-    if (currentItemToMove != null) {
-        AlertDialog(
-            onDismissRequest = { itemToMove = null },
-            title = { Text("Move '${currentItemToMove.name}'") },
-            text = {
-                Column {
-                    Text("Select target destination:", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    viewModel.allAvailableFolderPaths.forEach { (targetPath, displayLabel) ->
-                        TextButton(
-                            onClick = {
-                                viewModel.moveItemToFolder(currentItemToMove, targetPath)
-                                itemToMove = null
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            val isCurrent = currentItemToMove.folderPath == targetPath
-                            Text(
-                                text = if (isCurrent) "$displayLabel (Current)" else displayLabel,
-                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                OutlinedButton(onClick = { itemToMove = null }) { Text("Cancel") }
-            }
-        )
-    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FolderCard(
     folderName: String,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
-    onDelete: () -> Unit
+    onLongClick: () -> Unit
 ) {
     Card(
         modifier = Modifier
             .aspectRatio(1f)
-            .clickable { onClick() },
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
         shape = RoundedCornerShape(12.dp),
+        border = if (isSelected) BorderStroke(3.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -2638,39 +3536,36 @@ fun FolderCard(
                     text = folderName,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    maxLines = 1,
+                    maxLines = 2,
+                    textAlign = TextAlign.Center,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                    .size(28.dp)
-            ) {
-                Icon(
-                    Icons.Default.Delete,
-                    contentDescription = "Delete Folder",
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
+            if (isSelectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onClick() },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GalleryCard(
     item: VaultMediaItem,
     thumbnail: Bitmap?,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
     onRequestThumbnail: (VaultMediaItem) -> Unit,
     onCancelThumbnail: (String) -> Unit,
     onClick: () -> Unit,
-    onMove: () -> Unit,
-    onDelete: () -> Unit
+    onLongClick: () -> Unit
 ) {
     LaunchedEffect(item.id, thumbnail) {
         if (thumbnail == null) {
@@ -2684,11 +3579,19 @@ fun GalleryCard(
         }
     }
 
+    val videoTitle = remember(item.name, item.type) {
+        if (item.type == MediaType.VIDEO) stripFileExtension(item.name) else ""
+    }
+
     Card(
         modifier = Modifier
             .aspectRatio(1f)
-            .clickable { onClick() },
-        shape = RoundedCornerShape(12.dp)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
+        shape = RoundedCornerShape(12.dp),
+        border = if (isSelected) BorderStroke(3.dp, MaterialTheme.colorScheme.primary) else null
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (thumbnail != null && !thumbnail.isRecycled) {
@@ -2717,38 +3620,37 @@ fun GalleryCard(
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-            ) {
-                IconButton(
-                    onClick = onMove,
+            if (item.type == MediaType.VIDEO && videoTitle.isNotEmpty()) {
+                Box(
                     modifier = Modifier
-                        .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                        .size(28.dp)
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                            )
+                        )
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
                 ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.DriveFileMove,
-                        contentDescription = "Move",
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
+                    Text(
+                        text = videoTitle,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
-                IconButton(
-                    onClick = onDelete,
+            }
+
+            if (isSelectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onClick() },
                     modifier = Modifier
-                        .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                        .size(28.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Delete,
-                        contentDescription = "Delete",
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                )
             }
         }
     }
@@ -2777,14 +3679,10 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
     val delaySecs by viewModel.delaySeconds.collectAsState()
 
     var showControls by remember { mutableStateOf(true) }
-    var orientationMode by remember { mutableStateOf(0) }
 
     var currentVideoPosMs by remember { mutableStateOf(0L) }
     var currentVideoDurationMs by remember { mutableStateOf(0L) }
     var videoSeekAction by remember { mutableStateOf<((Long) -> Unit)?>(null) }
-
-    val configuration = LocalConfiguration.current
-    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     LaunchedEffect(Unit) {
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
@@ -2803,15 +3701,6 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
         }
     }
 
-    fun cycleOrientation() {
-        orientationMode = (orientationMode + 1) % 3
-        when (orientationMode) {
-            0 -> activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
-            1 -> activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            2 -> activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
-    }
-
     var dragX by remember { mutableStateOf(0f) }
     var dragY by remember { mutableStateOf(0f) }
 
@@ -2821,7 +3710,12 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
             .background(Color.Black)
             .pointerInput(Unit) {
                 detectTapGestures(
-                    onTap = { showControls = !showControls }
+                    onTap = { showControls = !showControls },
+                    onDoubleTap = {
+                        if (selectedItem?.type != MediaType.AUDIO) {
+                            viewModel.toggleZoom()
+                        }
+                    }
                 )
             }
             .pointerInput(Unit) {
@@ -2951,7 +3845,8 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 36.dp, end = 16.dp)
+                .statusBarsPadding()
+                .padding(top = 12.dp, end = 16.dp)
         ) {
             IconButton(
                 onClick = {
@@ -2970,7 +3865,9 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
             visible = showControls,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
         ) {
             Column(
                 modifier = Modifier
@@ -2983,13 +3880,14 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
                     text = selectedItem?.name ?: "",
                     color = Color.White,
                     style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
+                    maxLines = 2,
+                    textAlign = TextAlign.Center,
                     overflow = TextOverflow.Ellipsis
                 )
 
                 if (selectedItem?.type == MediaType.VIDEO || selectedItem?.type == MediaType.AUDIO) {
                     Spacer(modifier = Modifier.height(4.dp))
-                    
+
                     var sliderScrubbingValue by remember { mutableStateOf<Float?>(null) }
                     val currentPosFloat = sliderScrubbingValue ?: currentVideoPosMs.toFloat()
                     val durationFloat = currentVideoDurationMs.coerceAtLeast(1L).toFloat()
@@ -3058,24 +3956,6 @@ fun SlideshowScreen(viewModel: VaultViewModel) {
                             contentDescription = "Shuffle",
                             tint = if (isRandom) MaterialTheme.colorScheme.primary else Color.White
                         )
-                    }
-
-                    IconButton(onClick = { cycleOrientation() }) {
-                        Icon(
-                            Icons.Default.ScreenRotation,
-                            contentDescription = "Rotate Screen",
-                            tint = if (orientationMode != 0) MaterialTheme.colorScheme.primary else Color.White
-                        )
-                    }
-
-                    if (selectedItem?.type != MediaType.AUDIO) {
-                        IconButton(onClick = { viewModel.toggleZoom() }) {
-                            Icon(
-                                if (isZoomed) Icons.Default.ZoomInMap else Icons.Default.ZoomOutMap,
-                                contentDescription = "Zoom",
-                                tint = if (isZoomed) MaterialTheme.colorScheme.primary else Color.White
-                            )
-                        }
                     }
 
                     if (selectedItem?.type == MediaType.IMAGE) {
